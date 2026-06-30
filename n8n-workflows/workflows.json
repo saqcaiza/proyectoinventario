@@ -1,0 +1,248 @@
+{
+  "workflows": [
+    {
+      "name": "01 - Dashboard General",
+      "description": "GET /webhook/dashboard — KPIs generales del sistema",
+      "nodes": [
+        {
+          "name": "Webhook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "path": "dashboard",
+            "httpMethod": "GET",
+            "responseMode": "responseNode"
+          }
+        },
+        {
+          "name": "PostgreSQL - KPIs",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT (SELECT COUNT(*) FROM productos WHERE activo = true) AS total_productos, (SELECT COUNT(*) FROM alertas WHERE visto = false AND tipo = 'out_of_stock') AS alertas_criticas, (SELECT COUNT(*) FROM alertas WHERE visto = false AND tipo = 'reposicion') AS alertas_reposicion, (SELECT COUNT(*) FROM alertas WHERE visto = false AND tipo = 'no_comprar') AS alertas_no_comprar, (SELECT COUNT(*) FROM movimientos WHERE fecha >= NOW() - INTERVAL '7 days') AS movimientos_semana, (SELECT COALESCE(SUM(cantidad * precio_unitario), 0) FROM productos p WHERE activo = true) AS valor_inventario"
+          }
+        },
+        {
+          "name": "PostgreSQL - Productos Críticos",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT p.id, p.nombre, p.codigo, p.stock_actual, p.stock_minimo, p.stock_maximo, c.nombre AS categoria, ROUND((p.stock_actual::decimal / NULLIF(p.stock_maximo, 0)) * 100, 1) AS porcentaje_stock, CASE WHEN p.stock_actual <= 0 THEN 'agotado' WHEN p.stock_actual < p.stock_minimo * 0.5 THEN 'critico' WHEN p.stock_actual < p.stock_minimo THEN 'bajo' ELSE 'normal' END AS estado FROM productos p LEFT JOIN categorias c ON p.categoria_id = c.id WHERE p.activo = true ORDER BY porcentaje_stock ASC LIMIT 10"
+          }
+        },
+        {
+          "name": "Respond to Webhook",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ { kpis: $node['PostgreSQL - KPIs'].json, productos_criticos: $node['PostgreSQL - Productos Críticos'].json } }}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 - Productos CRUD",
+      "description": "GET /webhook/productos — Lista todos los productos con stock y estado",
+      "nodes": [
+        {
+          "name": "Webhook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "path": "productos",
+            "httpMethod": "GET",
+            "responseMode": "responseNode"
+          }
+        },
+        {
+          "name": "PostgreSQL - Productos",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT p.id, p.nombre, p.codigo, p.stock_actual, p.stock_minimo, p.stock_maximo, p.unidad, p.precio_unitario, c.nombre AS categoria, CASE WHEN p.stock_actual <= 0 THEN 'agotado' WHEN p.stock_actual < p.stock_minimo * 0.5 THEN 'critico' WHEN p.stock_actual < p.stock_minimo THEN 'bajo' ELSE 'normal' END AS estado, (SELECT COALESCE(SUM(cantidad), 0) FROM movimientos WHERE producto_id = p.id AND tipo = 'salida' AND fecha >= NOW() - INTERVAL '7 days') AS salidas_semana_actual, (SELECT COALESCE(SUM(cantidad), 0) FROM movimientos WHERE producto_id = p.id AND tipo = 'salida' AND fecha >= NOW() - INTERVAL '14 days' AND fecha < NOW() - INTERVAL '7 days') AS salidas_semana_anterior FROM productos p LEFT JOIN categorias c ON p.categoria_id = c.id WHERE p.activo = true ORDER BY p.nombre"
+          }
+        },
+        {
+          "name": "Respond to Webhook",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ $node['PostgreSQL - Productos'].json }}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 - Alertas",
+      "description": "GET /webhook/alertas — Alertas activas del sistema",
+      "nodes": [
+        {
+          "name": "Webhook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "path": "alertas",
+            "httpMethod": "GET",
+            "responseMode": "responseNode"
+          }
+        },
+        {
+          "name": "PostgreSQL - Alertas",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT a.id, a.tipo, a.nivel, a.mensaje, a.stock_actual, a.stock_proyectado, a.dias_restantes, a.cantidad_sugerida, a.visto, a.creado_en, p.nombre AS producto_nombre, p.codigo AS producto_codigo, c.nombre AS categoria FROM alertas a JOIN productos p ON a.producto_id = p.id LEFT JOIN categorias c ON p.categoria_id = c.id WHERE a.visto = false AND a.resuelto = false ORDER BY CASE a.nivel WHEN 'danger' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END, a.creado_en DESC"
+          }
+        },
+        {
+          "name": "Respond to Webhook",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ $node['PostgreSQL - Alertas'].json }}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 - Predicción Semanal por Producto",
+      "description": "GET /webhook/prediccion/:id — Análisis predictivo semanal de un producto",
+      "nodes": [
+        {
+          "name": "Webhook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "path": "prediccion/:id",
+            "httpMethod": "GET",
+            "responseMode": "responseNode"
+          }
+        },
+        {
+          "name": "PostgreSQL - Histórico Semanal",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "WITH semanas AS ( SELECT DATE_TRUNC('week', fecha)::DATE AS semana, SUM(CASE WHEN tipo = 'salida' THEN cantidad ELSE 0 END) AS salidas, SUM(CASE WHEN tipo = 'entrada' THEN cantidad ELSE 0 END) AS entradas FROM movimientos WHERE producto_id = {{ $json.params.id }} AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY DATE_TRUNC('week', fecha) ORDER BY semana ASC ) SELECT s.semana, s.salidas, s.entradas, AVG(s.salidas) OVER (ORDER BY s.semana ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS promedio_movil FROM semanas s"
+          }
+        },
+        {
+          "name": "PostgreSQL - Predicción",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT p.id, p.nombre, p.stock_actual, p.stock_minimo, ROUND(AVG(salidas_semana), 1) AS promedio_salidas_semanal, CASE WHEN AVG(salidas_semana) > 0 THEN ROUND(p.stock_actual / AVG(salidas_semana), 1) ELSE 99 END AS semanas_restantes, GREATEST(0, p.stock_actual - (AVG(salidas_semana) * 4)::INT) AS stock_en_4_semanas, GREATEST(0, p.stock_actual - (AVG(salidas_semana) * 2)::INT) AS stock_en_2_semanas, CASE WHEN AVG(salidas_semana) < 3 THEN 'no_comprar' WHEN p.stock_actual < p.stock_minimo THEN 'reposicion' WHEN p.stock_actual / NULLIF(AVG(salidas_semana), 0) < 2 THEN 'out_of_stock' ELSE 'normal' END AS prediccion_estado, ROUND(AVG(salidas_semana) * 4 * 1.2, 0) AS cantidad_recomendada_compra FROM productos p, ( SELECT SUM(cantidad) AS salidas_semana FROM movimientos WHERE producto_id = {{ $json.params.id }} AND tipo = 'salida' AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY DATE_TRUNC('week', fecha) ) sub WHERE p.id = {{ $json.params.id }} GROUP BY p.id, p.nombre, p.stock_actual, p.stock_minimo"
+          }
+        },
+        {
+          "name": "Respond to Webhook",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ { prediccion: $node['PostgreSQL - Predicción'].json[0], historico_semanal: $node['PostgreSQL - Histórico Semanal'].json } }}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 - Cron Análisis Semanal (Lunes 6AM)",
+      "description": "Ejecuta análisis predictivo semanal y genera alertas automáticas",
+      "nodes": [
+        {
+          "name": "Cron Lunes 6AM",
+          "type": "n8n-nodes-base.cron",
+          "parameters": {
+            "cronExpression": "0 6 * * 1"
+          }
+        },
+        {
+          "name": "PostgreSQL - Limpiar alertas viejas",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "UPDATE alertas SET resuelto = true WHERE creado_en < NOW() - INTERVAL '7 days' AND resuelto = false"
+          }
+        },
+        {
+          "name": "PostgreSQL - Calcular predicciones",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "SELECT p.id, p.nombre, p.stock_actual, p.stock_minimo, ROUND(COALESCE(AVG(sub.salidas_semana), 0), 1) AS promedio_semanal, CASE WHEN COALESCE(AVG(sub.salidas_semana), 0) > 0 THEN ROUND(p.stock_actual / AVG(sub.salidas_semana), 1) ELSE 99 END AS semanas_restantes FROM productos p LEFT JOIN ( SELECT producto_id, SUM(cantidad) AS salidas_semana FROM movimientos WHERE tipo = 'salida' AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY producto_id, DATE_TRUNC('week', fecha) ) sub ON p.id = sub.producto_id WHERE p.activo = true GROUP BY p.id, p.nombre, p.stock_actual, p.stock_minimo"
+          }
+        },
+        {
+          "name": "PostgreSQL - Insertar alertas out_of_stock",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "INSERT INTO alertas (producto_id, tipo, nivel, mensaje, stock_actual, dias_restantes, cantidad_sugerida, semana_analisis) SELECT id, 'out_of_stock', 'danger', nombre || ' se agotará en menos de 2 semanas. Promedio consumo: ' || promedio_semanal || ' und/sem.', stock_actual, (semanas_restantes * 7)::INT, (promedio_semanal * 4 * 1.2)::INT, DATE_TRUNC('week', NOW())::DATE FROM ( SELECT p.id, p.nombre, p.stock_actual, ROUND(COALESCE(AVG(sub.s), 0), 1) AS promedio_semanal, CASE WHEN COALESCE(AVG(sub.s), 0) > 0 THEN ROUND(p.stock_actual / AVG(sub.s), 1) ELSE 99 END AS semanas_restantes FROM productos p LEFT JOIN (SELECT producto_id, SUM(cantidad) s FROM movimientos WHERE tipo='salida' AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY producto_id, DATE_TRUNC('week', fecha)) sub ON p.id = sub.producto_id WHERE p.activo=true GROUP BY p.id, p.nombre, p.stock_actual ) t WHERE semanas_restantes < 2 AND promedio_semanal > 0"
+          }
+        },
+        {
+          "name": "PostgreSQL - Insertar alertas reposicion",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "INSERT INTO alertas (producto_id, tipo, nivel, mensaje, stock_actual, cantidad_sugerida, semana_analisis) SELECT p.id, 'reposicion', 'warning', p.nombre || ' está bajo el stock mínimo (' || p.stock_minimo || '). Pedir ' || (COALESCE(avg_s, 0) * 4 * 1.2)::INT || ' unidades.', p.stock_actual, (COALESCE(avg_s, 0) * 4 * 1.2)::INT, DATE_TRUNC('week', NOW())::DATE FROM productos p LEFT JOIN (SELECT producto_id, AVG(s) avg_s FROM (SELECT producto_id, SUM(cantidad) s FROM movimientos WHERE tipo='salida' AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY producto_id, DATE_TRUNC('week', fecha)) t GROUP BY producto_id) sub ON p.id = sub.producto_id WHERE p.activo = true AND p.stock_actual < p.stock_minimo AND p.stock_actual > 0"
+          }
+        },
+        {
+          "name": "PostgreSQL - Insertar alertas no_comprar",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "INSERT INTO alertas (producto_id, tipo, nivel, mensaje, stock_actual, dias_restantes, semana_analisis) SELECT p.id, 'no_comprar', 'info', p.nombre || ' tiene baja rotación (' || COALESCE(avg_s, 0)::INT || ' und/sem). No reponer hasta reducir stock actual (' || p.stock_actual || ' und).', p.stock_actual, NULL, DATE_TRUNC('week', NOW())::DATE FROM productos p LEFT JOIN (SELECT producto_id, AVG(s) avg_s FROM (SELECT producto_id, SUM(cantidad) s FROM movimientos WHERE tipo='salida' AND fecha >= NOW() - INTERVAL '8 weeks' GROUP BY producto_id, DATE_TRUNC('week', fecha)) t GROUP BY producto_id) sub ON p.id = sub.producto_id WHERE p.activo = true AND p.stock_actual > p.stock_maximo * 0.7 AND COALESCE(avg_s, 0) < 5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "06 - Registrar Movimiento",
+      "description": "POST /webhook/movimiento — Registra entrada o salida de stock",
+      "nodes": [
+        {
+          "name": "Webhook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "path": "movimiento",
+            "httpMethod": "POST",
+            "responseMode": "responseNode"
+          }
+        },
+        {
+          "name": "PostgreSQL - Insertar movimiento",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "INSERT INTO movimientos (producto_id, tipo, cantidad, motivo) VALUES ({{ $json.body.producto_id }}, '{{ $json.body.tipo }}', {{ $json.body.cantidad }}, '{{ $json.body.motivo ?? 'Manual' }}') RETURNING id"
+          }
+        },
+        {
+          "name": "PostgreSQL - Actualizar stock",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "executeQuery",
+            "query": "UPDATE productos SET stock_actual = CASE WHEN '{{ $json.body.tipo }}' = 'entrada' THEN stock_actual + {{ $json.body.cantidad }} ELSE GREATEST(0, stock_actual - {{ $json.body.cantidad }}) END, actualizado_en = NOW() WHERE id = {{ $json.body.producto_id }} RETURNING id, nombre, stock_actual"
+          }
+        },
+        {
+          "name": "Respond to Webhook",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ { success: true, movimiento_id: $node['PostgreSQL - Insertar movimiento'].json[0].id, stock_actualizado: $node['PostgreSQL - Actualizar stock'].json[0] } }}"
+          }
+        }
+      ]
+    }
+  ],
+  "_instrucciones": {
+    "importar": "En n8n: Settings → Import Workflow → pegar el JSON de cada workflow",
+    "credenciales": "Crear credencial PostgreSQL con: host=postgres, port=5432, db=inventario, user=admin, pass=secret123",
+    "activar_cron": "El workflow 05 debe activarse manualmente después de importar",
+    "endpoints_disponibles": {
+      "GET /webhook/dashboard": "KPIs generales",
+      "GET /webhook/productos": "Lista de productos con stock",
+      "GET /webhook/alertas": "Alertas activas",
+      "GET /webhook/prediccion/:id": "Predicción semanal de un producto",
+      "POST /webhook/movimiento": "Registrar entrada/salida"
+    }
+  }
+}
